@@ -20,7 +20,7 @@ from scipy.stats import chi2
 
 from simulation import generate_data, axis_point
 from optimizers import fit_teacher, fit_student
-from diagnostics import empirical_godambe, output_ci_linearized
+from diagnostics import empirical_godambe
 from ifel_core import compute_ifel_pseudovalues, el_ratio_mean_1d, net_output
 
 torch.set_default_dtype(torch.double)
@@ -158,17 +158,17 @@ def _trial_worker(task):
         # Wald method
         for wi, method in enumerate(WALD_METHODS):
             mi = n_ifel + wi
-            for ai, alpha in enumerate(ALPHAS):
-                try:
-                    res = output_ci_linearized(
-                        theta_hat, x_star, geom, d_in=d_in, h1=h1, h2=h2,
-                        alpha=alpha, method="linearized")
-                    lo, hi = res["ci"]
-                    if np.isfinite(lo) and np.isfinite(hi):
-                        if lo <= psi_trues[j] <= hi:
-                            covered[mi, ai, j] = 1
-                except Exception:
-                    pass
+            try:
+                th = theta_hat.detach().clone().requires_grad_(True)
+                psi_hat = net_output(th, x_star, d_in, h1, h2)
+                grad_psi = torch.autograd.grad(psi_hat, th)[0].detach()
+                psi_hat = float(psi_hat.detach())
+                var_wald = float(grad_psi @ geom.Sigma @ grad_psi)
+                if np.isfinite(var_wald) and var_wald > 0.0:
+                    stat = (psi_hat - psi_true) ** 2 / var_wald
+                    covered[mi, :, j] = (stat <= CHI2_CUTOFFS).astype(np.int8)
+            except Exception:
+                pass
 
     return covered
 
@@ -237,12 +237,6 @@ def run(M=300, n_jobs=16, n_vals=(120, 250, 500)):
             ax = axes[row][col]
 
             # MC standard error band
-            for nom in nominal:
-                se = math.sqrt(nom * (1 - nom) / M)
-                ax.fill_between([nom - 2*se, nom + 2*se],
-                                [nom - 2*se, nom + 2*se],
-                                alpha=0.0)  # placeholder
-            # 2-SE band around diagonal
             se_curve = np.sqrt(nominal * (1 - nominal) / M)
             ax.fill_between(nominal, nominal - 2*se_curve,
                             nominal + 2*se_curve,

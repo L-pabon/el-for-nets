@@ -4,7 +4,7 @@ import torch
 from torch import optim
 
 from ifel_core import (
-    n_params, batch_outputs, negloglik_batch, make_spd,
+    n_params, batch_outputs, negloglik_batch, negloglik_weighted, make_spd,
     DEFAULT_ACTIVATION,
 )
 
@@ -192,6 +192,33 @@ def fit_student(X, y, sigma, d_in, h1, h2, seed=0, n_restarts=1,
     if return_info:
         return best_theta, best_info
     return best_theta
+
+
+def weighted_refit(theta_init, X, y, w, sigma, d_in, h1, h2,
+                   activation=DEFAULT_ACTIVATION, max_iter=200,
+                   grad_tol=1e-12, adam_steps=0, adam_lr=1e-4,
+                   return_info=False):
+    w = torch.as_tensor(w, dtype=theta_init.dtype, device=theta_init.device)
+    w = w.reshape(-1)
+    sw = torch.sum(w)
+    if float(sw) <= 0.0:
+        raise RuntimeError("Non-positive total weight in weighted refit.")
+    w = w / sw
+
+    def weighted_loss(th):
+        return negloglik_weighted(
+            th, X, y, w, sigma, d_in, h1, h2, activation=activation)
+
+    theta_refit, info = _lbfgs_polish(
+        theta_init, weighted_loss, adam_steps=adam_steps, adam_lr=adam_lr,
+        max_iter=max_iter, tolerance_grad=grad_tol)
+    info = dict(info)
+    info["max_weight"] = float(torch.max(w))
+    info["ess"] = float(1.0 / torch.sum(w ** 2))
+
+    if return_info:
+        return theta_refit, info
+    return theta_refit
 
 
 def weighted_refit_local(theta_hat, weights, X, y, sigma, d_in, h1, h2,

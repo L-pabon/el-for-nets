@@ -14,6 +14,7 @@ from ifel_core import (
     DEFAULT_ACTIVATION, n_params,
     net_output, batch_outputs, negloglik_batch,
     compute_ifel_pseudovalues, el_ratio_mean_1d, ifel_ci_from_values, ifel_ci,
+    ifel_tr_stat_at_psi,
 )
 from optimizers import fit_teacher, fit_student, weighted_refit_local
 from diagnostics import (
@@ -93,6 +94,16 @@ def axis_point(value, d_in, axis=0):
     x = torch.zeros(d_in)
     x[axis] = value
     return x
+
+
+TRUTH_STAT_METHODS = [
+    ("IFEL-score-ctr", "score", 0),
+    ("IFEL-GN-ctr", "gauss_newton", 0),
+    ("IFEL-TR1-score", "score", 1),
+    ("IFEL-TR1-GN", "gauss_newton", 1),
+    ("IFEL-TR2-score", "score", 2),
+    ("IFEL-TR2-GN", "gauss_newton", 2),
+]
 
 
 # ── Phase 1: local linearization validity ─────────────────────────────
@@ -430,6 +441,260 @@ def phase2_wilks_calibration_and_coverage(
         print(f"  M={M}: KS slope vs n = {ks_slope:.6e}, "
               f"CvM slope vs n = {cvm_slope:.6e}, "
               f"decreasing={bool((ks_slope < 0) and (cvm_slope < 0))}")
+
+    return results
+
+
+def _phase2_truth_stat_worker(task):
+    try:
+        torch.set_num_threads(1)
+    except Exception:
+        pass
+    try:
+        torch.set_num_interop_threads(1)
+    except Exception:
+        pass
+
+    n = int(task["n"])
+    trial_idx = int(task["trial_idx"])
+    test_x1 = task["test_x1"]
+    base_seed = int(task["base_seed"])
+    d_in = int(task["d_in"])
+    h1 = int(task["h1"])
+    h2 = int(task["h2"])
+    sigma = float(task["sigma"])
+    ridge = float(task["ridge"])
+    adjoint_solver = task["adjoint_solver"]
+    trunc_tau = float(task["trunc_tau"])
+    activation = task["activation"]
+    outer_mode = task["outer_mode"]
+    max_refit_iter = int(task["max_refit_iter"])
+    refit_grad_tol = float(task["refit_grad_tol"])
+    theta_true = torch.as_tensor(task["theta_true"], dtype=torch.double)
+
+    n_pts = len(test_x1)
+    n_methods = len(TRUTH_STAT_METHODS)
+    stats = np.full((n_methods, n_pts), np.nan, dtype=np.float64)
+    diag = {
+        "profile_gap_abs": np.zeros((n_methods, n_pts), dtype=np.float64),
+        "weighted_score_norm": np.zeros((n_methods, n_pts), dtype=np.float64),
+        "theta_step_norm": np.zeros((n_methods, n_pts), dtype=np.float64),
+        "max_weight": np.zeros((n_methods, n_pts), dtype=np.float64),
+        "ess": np.zeros((n_methods, n_pts), dtype=np.float64),
+        "diag_count": np.zeros((n_methods, n_pts), dtype=np.int64),
+        "completed_stages": np.zeros((n_methods, n_pts), dtype=np.int64),
+    }
+
+    seed = base_seed + 1_000_000 * n + 10_000 * int(task["M"]) + trial_idx
+    X, y = generate_data(theta_true, seed=seed, d_in=d_in, h1=h1, h2=h2,
+                         n=n, sigma=sigma, activation=activation,
+                         input_dist="uniform_box", input_box=5.0)
+    theta_hat = fit_student(X, y, sigma, d_in, h1, h2, seed=seed + 12345,
+                            activation=activation)
+
+    for j, x_val in enumerate(test_x1):
+        x_star = axis_point(float(x_val), d_in=d_in)
+        psi_true = float(net_output(theta_true, x_star, d_in, h1, h2,
+                                    activation=activation))
+
+        for m_idx, (_, variant, n_relin) in enumerate(TRUTH_STAT_METHODS):
+            try:
+                if n_relin == 0:
+                    base = compute_ifel_pseudovalues(
+                        theta_hat, X, y, x_star, sigma, d_in, h1, h2,
+                        variant=variant, ridge=ridge,
+                        adjoint_solver=adjoint_solver, trunc_tau=trunc_tau,
+                        activation=activation, center=True)
+                    v = base["v"].detach().cpu().numpy()
+                    if outer_mode == "el_then_ael":
+                        res = el_ratio_mean_1d(v, psi_true, mode="el")
+                        if not res["success"]:
+                            res = el_ratio_mean_1d(v, psi_true, mode="ael")
+                    else:
+                        res = el_ratio_mean_1d(v, psi_true, mode=outer_mode)
+                    if res["success"] and np.isfinite(res["stat"]):
+                        stats[m_idx, j] = float(res["stat"])
+                else:
+                    tr_out = ifel_tr_stat_at_psi(
+                        theta_hat, X, y, x_star, psi_true, sigma, d_in, h1, h2,
+                        variant=variant, ridge=ridge, n_relin=n_relin,
+                        outer_mode=outer_mode, inner_mode="el",
+                        adjoint_solver=adjoint_solver, trunc_tau=trunc_tau,
+                        activation=activation, max_refit_iter=max_refit_iter,
+                        refit_grad_tol=refit_grad_tol)
+                    if tr_out["success"] and np.isfinite(tr_out["stat"]):
+                        stats[m_idx, j] = float(tr_out["stat"])
+
+                    stages = tr_out["stages"]
+                    if stages:
+                        last = stages[-1]
+                        diag["profile_gap_abs"][m_idx, j] = abs(last["profile_gap"])
+                        diag["weighted_score_norm"][m_idx, j] = (
+                            last["pseudo"]["weighted_score_norm"])
+                        diag["theta_step_norm"][m_idx, j] = last["theta_step_norm"]
+                        diag["max_weight"][m_idx, j] = last["max_weight"]
+                        diag["ess"][m_idx, j] = last["ess"]
+                        diag["diag_count"][m_idx, j] = 1
+                        diag["completed_stages"][m_idx, j] = tr_out["n_relin_completed"]
+            except Exception:
+                continue
+
+    return {"stats": stats, "diag": diag}
+
+
+def phase2_truth_stat_relinearization(
+        n_grid=(120, 200), M_grid=(400,), test_x1=(-2.0, -0.5, 1.5, 2.5),
+        base_seed=0, d_in=1, h1=2, h2=2, sigma=0.40, ridge=1e-10,
+        n_jobs=16, activation=DEFAULT_ACTIVATION, adjoint_solver="ridge",
+        trunc_tau=1e-8, outer_mode="el", max_refit_iter=200,
+        refit_grad_tol=1e-12):
+    theta_true = fit_teacher(d_in, h1, h2, seed=base_seed, activation=activation,
+                             input_dist="uniform_box", input_box=5.0)
+    n_jobs_eff = min(int(max(1, n_jobs)), int(os.cpu_count() or 1), 16)
+    q_levels = np.array([0.50, 0.90, 0.95, 0.99], dtype=float)
+    q_theory = chi2.ppf(q_levels, df=1)
+    cutoff_95 = float(chi2.ppf(0.95, df=1))
+    results = []
+
+    for M in M_grid:
+        for n in n_grid:
+            n_pts = len(test_x1)
+            n_methods = len(TRUTH_STAT_METHODS)
+            stat_true = [[[] for _ in range(n_pts)] for _ in range(n_methods)]
+            stat_fail = np.zeros((n_methods, n_pts), dtype=int)
+            diag_sums = {
+                "profile_gap_abs": np.zeros((n_methods, n_pts), dtype=np.float64),
+                "weighted_score_norm": np.zeros((n_methods, n_pts), dtype=np.float64),
+                "theta_step_norm": np.zeros((n_methods, n_pts), dtype=np.float64),
+                "max_weight": np.zeros((n_methods, n_pts), dtype=np.float64),
+                "ess": np.zeros((n_methods, n_pts), dtype=np.float64),
+                "diag_count": np.zeros((n_methods, n_pts), dtype=np.int64),
+                "completed_stages": np.zeros((n_methods, n_pts), dtype=np.int64),
+            }
+
+            theta_true_np = theta_true.detach().cpu().numpy()
+            tasks = []
+            for m in range(M):
+                tasks.append({
+                    "trial_idx": m,
+                    "M": int(M),
+                    "n": int(n),
+                    "test_x1": tuple(float(v) for v in test_x1),
+                    "base_seed": int(base_seed),
+                    "d_in": int(d_in),
+                    "h1": int(h1),
+                    "h2": int(h2),
+                    "sigma": float(sigma),
+                    "ridge": float(ridge),
+                    "adjoint_solver": adjoint_solver,
+                    "trunc_tau": float(trunc_tau),
+                    "activation": activation,
+                    "outer_mode": outer_mode,
+                    "max_refit_iter": int(max_refit_iter),
+                    "refit_grad_tol": float(refit_grad_tol),
+                    "theta_true": theta_true_np,
+                })
+
+            n_workers = min(n_jobs_eff, M)
+            ctx = mp.get_context("spawn")
+            with ctx.Pool(processes=n_workers) as pool:
+                pbar = tqdm(total=M, desc=f"TruthStat n={n}, M={M}")
+                for done, out in enumerate(
+                        pool.imap_unordered(_phase2_truth_stat_worker, tasks,
+                                            chunksize=1), start=1):
+                    stats = out["stats"]
+                    for m_idx in range(n_methods):
+                        for j in range(n_pts):
+                            sval = stats[m_idx, j]
+                            if np.isfinite(sval):
+                                stat_true[m_idx][j].append(float(sval))
+                            else:
+                                stat_fail[m_idx, j] += 1
+                    for key in diag_sums:
+                        diag_sums[key] += out["diag"][key]
+                    pbar.update(1)
+                    pbar.set_postfix(done=done)
+                pbar.close()
+
+            cfg = {
+                "n": int(n),
+                "M": int(M),
+                "test_x1": list(test_x1),
+                "outer_mode": outer_mode,
+                "methods": {},
+            }
+
+            print()
+            print(f"=== Phase 2 truth-stat summary: n={n}, M={M}, outer={outer_mode} ===")
+            for m_idx, (name, _, n_relin) in enumerate(TRUTH_STAT_METHODS):
+                print(f"  {name}:")
+                method_cfg = {"n_relin": int(n_relin), "by_x": {}}
+                for j, x_val in enumerate(test_x1):
+                    vals = np.asarray(stat_true[m_idx][j], dtype=float)
+                    if vals.size == 0:
+                        ks = np.nan
+                        cvm = np.nan
+                        q_obs = np.full_like(q_levels, np.nan, dtype=float)
+                        acc95 = np.nan
+                        mean_stat = np.nan
+                    else:
+                        q_obs = np.quantile(vals, q_levels)
+                        acc95 = float(np.mean(vals <= cutoff_95))
+                        mean_stat = float(np.mean(vals))
+                        if vals.size < 10:
+                            ks = np.nan
+                            cvm = np.nan
+                        else:
+                            ks = float(kstest(vals, "chi2", args=(1,)).statistic)
+                            cvm = float(cramervonmises(vals, chi2(df=1).cdf).statistic)
+
+                    diag_count = int(diag_sums["diag_count"][m_idx, j])
+                    diag_entry = {
+                        "mean_abs_profile_gap": (
+                            float(diag_sums["profile_gap_abs"][m_idx, j] / diag_count)
+                            if diag_count > 0 else np.nan),
+                        "mean_weighted_score_norm": (
+                            float(diag_sums["weighted_score_norm"][m_idx, j] / diag_count)
+                            if diag_count > 0 else np.nan),
+                        "mean_theta_step_norm": (
+                            float(diag_sums["theta_step_norm"][m_idx, j] / diag_count)
+                            if diag_count > 0 else np.nan),
+                        "mean_max_weight": (
+                            float(diag_sums["max_weight"][m_idx, j] / diag_count)
+                            if diag_count > 0 else np.nan),
+                        "mean_ess": (
+                            float(diag_sums["ess"][m_idx, j] / diag_count)
+                            if diag_count > 0 else np.nan),
+                        "mean_completed_stages": (
+                            float(diag_sums["completed_stages"][m_idx, j] / diag_count)
+                            if diag_count > 0 else np.nan),
+                    }
+
+                    print(f"    x={x_val:+.1f}: n_stat={vals.size}, fail={stat_fail[m_idx, j]}, "
+                          f"mean={mean_stat:.4f}, acc95={acc95:.3f}, "
+                          f"KS={ks:.4f}, CvM={cvm:.4f}")
+                    print(f"      q_obs={np.array2string(q_obs, precision=3)}")
+                    print(f"      q_chi2={np.array2string(q_theory, precision=3)}")
+                    if n_relin > 0:
+                        print(f"      |gap|={diag_entry['mean_abs_profile_gap']:.4e}, "
+                              f"||sum p g||={diag_entry['mean_weighted_score_norm']:.4e}, "
+                              f"step={diag_entry['mean_theta_step_norm']:.4e}, "
+                              f"max_w={diag_entry['mean_max_weight']:.4f}, "
+                              f"ESS={diag_entry['mean_ess']:.2f}")
+
+                    method_cfg["by_x"][str(x_val)] = {
+                        "n_stat": int(vals.size),
+                        "stat_fail": int(stat_fail[m_idx, j]),
+                        "mean_stat": mean_stat,
+                        "accept_95": acc95,
+                        "ks": ks,
+                        "cvm": cvm,
+                        "quantiles_obs": q_obs.tolist(),
+                        "quantiles_chi2_df1": q_theory.tolist(),
+                        "diagnostics": diag_entry,
+                    }
+                cfg["methods"][name] = method_cfg
+            results.append(cfg)
 
     return results
 
@@ -1129,6 +1394,19 @@ if __name__ == "__main__":
                 n_grid=(80, 120, 200, 400), M_grid=(300, 500),
                 test_x1=(-2.0, -0.5, 1.5, 2.5), n_jobs=n_jobs,
                 variant=variant)
+    elif len(sys.argv) > 1 and sys.argv[1] == "phase2_truth":
+        mode = sys.argv[2] if len(sys.argv) > 2 else "quick"
+        n_jobs = int(sys.argv[3]) if len(sys.argv) > 3 else 16
+        if mode == "quick":
+            phase2_truth_stat_relinearization(
+                n_grid=(120,), M_grid=(40,),
+                test_x1=(-2.0, -0.5, 1.5, 2.5), n_jobs=n_jobs,
+                outer_mode="el")
+        else:
+            phase2_truth_stat_relinearization(
+                n_grid=(120, 200), M_grid=(400,),
+                test_x1=(-2.0, -0.5, 1.5, 2.5), n_jobs=n_jobs,
+                outer_mode="el")
     elif len(sys.argv) > 1 and sys.argv[1] == "ifel_demo":
         variant = sys.argv[2] if len(sys.argv) > 2 else "gauss_newton"
         d_in, h1, h2 = 1, 2, 2

@@ -89,12 +89,35 @@ def negloglik_batch(theta, X, y, sigma, d_in, h1, h2,
     return 0.5 * torch.mean((y - preds) ** 2) / (sigma ** 2)
 
 
+def negloglik_weighted(theta, X, y, w, sigma, d_in, h1, h2,
+                       activation=DEFAULT_ACTIVATION):
+    w = torch.as_tensor(w, dtype=theta.dtype, device=theta.device).reshape(-1)
+    sw = torch.sum(w)
+    if float(sw) <= 0.0:
+        raise ValueError("Weighted loss requires positive total weight.")
+    w = w / sw
+    preds = batch_outputs(theta, X, d_in, h1, h2, activation)
+    return 0.5 * torch.sum(w * (y - preds) ** 2) / (sigma ** 2)
+
+
 def make_spd(M, ridge=1e-8):
     M = 0.5 * (M + M.T)
     evals, evecs = torch.linalg.eigh(M)
     eps = ridge * max(float(evals.max()), 1.0)
     evals = torch.clamp(evals, min=eps)
     return evecs @ torch.diag(evals) @ evecs.T
+
+
+def _normalize_simplex_weights(weights, n, *, dtype, device):
+    if weights is None:
+        return torch.full((n,), 1.0 / n, dtype=dtype, device=device)
+    w = torch.as_tensor(weights, dtype=dtype, device=device).reshape(-1)
+    if w.numel() != n:
+        raise ValueError(f"Expected {n} weights, got {w.numel()}.")
+    sw = torch.sum(w)
+    if float(sw) <= 0.0:
+        raise ValueError("Weights must have positive total mass.")
+    return w / sw
 
 
 # ── Step 2: compute g_i, A_hat, r_x ───────────────────────────────────
@@ -128,16 +151,22 @@ def _score_matrix(theta_hat, X, y, sigma, d_in, h1, h2,
 
 
 def _bread_matrix(theta_hat, X, y, sigma, d_in, h1, h2,
-                  variant="score", activation=DEFAULT_ACTIVATION):
+                  variant="score", activation=DEFAULT_ACTIVATION,
+                  weights=None):
     n = X.shape[0]
+    w = _normalize_simplex_weights(
+        weights, n, dtype=theta_hat.dtype, device=theta_hat.device)
+
     if variant == "score":
         if HAS_TORCH_FUNC:
             def mean_loss(th):
-                return negloglik_batch(th, X, y, sigma, d_in, h1, h2, activation)
+                return negloglik_weighted(
+                    th, X, y, w, sigma, d_in, h1, h2, activation)
             A = func_hessian(mean_loss)(theta_hat).detach()
             return 0.5 * (A + A.T)
         H = torch.autograd.functional.hessian(
-            lambda th: negloglik_batch(th, X, y, sigma, d_in, h1, h2, activation),
+            lambda th: negloglik_weighted(
+                th, X, y, w, sigma, d_in, h1, h2, activation),
             theta_hat).detach()
         return 0.5 * (H + H.T)
 
@@ -147,7 +176,7 @@ def _bread_matrix(theta_hat, X, y, sigma, d_in, h1, h2,
                 return net_output(th, x_i, d_in, h1, h2, activation)
             jac_i = vmap(func_grad(f_i), in_dims=(None, 0))(
                 theta_hat, X).detach()
-            A = (jac_i.T @ jac_i) / (n * sigma ** 2)
+            A = jac_i.T @ (w[:, None] * jac_i) / (sigma ** 2)
             return 0.5 * (A + A.T)
         p = theta_hat.numel()
         A = torch.zeros(p, p, dtype=theta_hat.dtype, device=theta_hat.device)
@@ -155,8 +184,7 @@ def _bread_matrix(theta_hat, X, y, sigma, d_in, h1, h2,
             th = theta_hat.clone().detach().requires_grad_(True)
             fi = net_output(th, X[i], d_in, h1, h2, activation)
             ji = torch.autograd.grad(fi, th)[0].detach()
-            A += torch.outer(ji, ji) / (sigma ** 2)
-        A = A / n
+            A += w[i] * torch.outer(ji, ji) / (sigma ** 2)
         return 0.5 * (A + A.T)
 
     raise ValueError(f"Unknown IFEL variant: {variant}")
@@ -223,29 +251,62 @@ def compute_ifel_pseudovalues(theta_hat, X, y, x_star, sigma,
                               variant="gauss_newton", ridge=1e-10,
                               adjoint_solver="ridge", trunc_tau=1e-8,
                               activation=DEFAULT_ACTIVATION,
-                              center=False):
+                              center=True):
+    n = X.shape[0]
+    base_w = torch.full((n,), 1.0 / n, dtype=theta_hat.dtype,
+                        device=theta_hat.device)
+    return compute_ifel_pseudovalues_at_base(
+        theta_hat, base_w, X, y, x_star, sigma, d_in, h1, h2,
+        variant=variant, ridge=ridge, adjoint_solver=adjoint_solver,
+        trunc_tau=trunc_tau, activation=activation, center=center)
 
-    psi_hat, r_x, _ = _psi_grad_hess(
-        theta_hat, x_star, d_in, h1, h2, activation, need_hess=False)
-    g = _score_matrix(theta_hat, X, y, sigma, d_in, h1, h2, activation)
-    A = _bread_matrix(theta_hat, X, y, sigma, d_in, h1, h2, variant, activation)
+
+def compute_ifel_pseudovalues_at_base(theta_base, base_w, X, y, x_star, sigma,
+                                      d_in, h1, h2,
+                                      variant="gauss_newton", ridge=1e-10,
+                                      adjoint_solver="ridge", trunc_tau=1e-8,
+                                      activation=DEFAULT_ACTIVATION,
+                                      center=True):
+    n = X.shape[0]
+    w = _normalize_simplex_weights(
+        base_w, n, dtype=theta_base.dtype, device=theta_base.device)
+
+    psi_base, r_x, _ = _psi_grad_hess(
+        theta_base, x_star, d_in, h1, h2, activation, need_hess=False)
+    g = _score_matrix(theta_base, X, y, sigma, d_in, h1, h2, activation)
+    A = _bread_matrix(
+        theta_base, X, y, sigma, d_in, h1, h2,
+        variant=variant, activation=activation, weights=w)
     s_x, solve_info = _solve_ifel_adjoint(
         A, r_x, ridge=ridge, solver=adjoint_solver,
         trunc_tau=trunc_tau, return_info=True)
 
     phi = -(g @ s_x)
-    phi_bar = phi.mean()
+    phi_bar = torch.dot(w, phi)
     if center:
-        v = float(psi_hat) + (phi - phi_bar)
+        v = float(psi_base) + (phi - phi_bar)
     else:
-        v = float(psi_hat) + phi
+        v = float(psi_base) + phi
 
+    weighted_score = torch.sum(w[:, None] * g, dim=0)
     return {
-        "psi_hat": float(psi_hat), "r_x": r_x, "scores": g, "bread": A,
-        "s_x": s_x, "phi": phi, "phi_bar": float(phi_bar),
-        "phi_centered": phi - phi_bar, "v": v,
-        "variant": variant, "centered": center,
-        "adjoint_solver": adjoint_solver, "trunc_tau": trunc_tau,
+        "psi_hat": float(psi_base),
+        "psi_base": float(psi_base),
+        "r_x": r_x,
+        "scores": g,
+        "weighted_scores": weighted_score,
+        "weighted_score_norm": float(weighted_score.norm()),
+        "bread": A,
+        "s_x": s_x,
+        "phi": phi,
+        "phi_bar": float(phi_bar),
+        "phi_centered": phi - phi_bar,
+        "v": v,
+        "base_w": w,
+        "variant": variant,
+        "centered": center,
+        "adjoint_solver": adjoint_solver,
+        "trunc_tau": trunc_tau,
         "solve_info": solve_info,
     }
 
@@ -365,6 +426,15 @@ def el_ratio_mean_1d(v, psi, mode="el", a_n=None):
             "max_weight": max_weight, "ess": ess}
 
 
+def _el_ratio_mean_1d_with_fallback(v, psi, mode="el_then_ael"):
+    if mode == "el_then_ael":
+        res = el_ratio_mean_1d(v, psi, mode="el")
+        if res["success"]:
+            return res
+        return el_ratio_mean_1d(v, psi, mode="ael")
+    return el_ratio_mean_1d(v, psi, mode=mode)
+
+
 def _invert_stat_curve(stat_fn, center, left, right, cutoff,
                        n_grid=120, tol=1e-6):
     center_val = stat_fn(center) - cutoff
@@ -431,22 +501,14 @@ def ifel_ci_from_values(v, alpha=0.05, el_mode="el", bartlett=True):
     el_diag = {"n_el": 0, "n_ael": 0, "n_fail": 0}
 
     def stat_fn(psi):
-        if el_mode == "el_then_ael":
-            res = el_ratio_mean_1d(v, psi, mode="el")
-            if res["success"]:
+        res = _el_ratio_mean_1d_with_fallback(v, psi, mode=el_mode)
+        if res["success"]:
+            if res["mode_used"] == "el":
                 el_diag["n_el"] += 1
             else:
-                res = el_ratio_mean_1d(v, psi, mode="ael")
-                if res["success"]:
-                    el_diag["n_ael"] += 1
-                else:
-                    el_diag["n_fail"] += 1
+                el_diag["n_ael"] += 1
         else:
-            res = el_ratio_mean_1d(v, psi, mode=el_mode)
-            if res["success"]:
-                el_diag["n_el" if el_mode == "el" else "n_ael"] += 1
-            else:
-                el_diag["n_fail"] += 1
+            el_diag["n_fail"] += 1
         return float(res["stat"]) if res["success"] else np.inf
 
     # Adaptive bracket: start at 4 sd, expand until stat > cutoff on both sides
@@ -496,7 +558,7 @@ def ifel_ci(theta_hat, X, y, x_star, sigma, d_in, h1, h2,
             alpha=0.05, variant="gauss_newton", ridge=1e-10,
             adjoint_solver="ridge", trunc_tau=1e-8,
             el_mode="el", activation=DEFAULT_ACTIVATION,
-            center=False, bartlett=True):
+            center=True, bartlett=True):
     n = X.shape[0]
     ifel = compute_ifel_pseudovalues(
         theta_hat, X, y, x_star, sigma, d_in, h1, h2,
@@ -536,3 +598,113 @@ def ifel_ci(theta_hat, X, y, x_star, sigma, d_in, h1, h2,
         "lambda_max_A": float(A_evals[-1]),
         "solve_info": solve,
     }
+
+
+def ifel_tr_stat_at_psi(theta_hat, X, y, x_star, psi, sigma, d_in, h1, h2,
+                        variant="gauss_newton", ridge=1e-10, n_relin=1,
+                        outer_mode="el_then_ael", inner_mode="el",
+                        adjoint_solver="ridge", trunc_tau=1e-8,
+                        activation=DEFAULT_ACTIVATION,
+                        max_refit_iter=200, refit_grad_tol=1e-12):
+    from optimizers import weighted_refit
+
+    if inner_mode != "el":
+        raise ValueError("Relinearization currently requires inner_mode='el'.")
+
+    n = X.shape[0]
+    base_w = torch.full((n,), 1.0 / n, dtype=theta_hat.dtype,
+                        device=theta_hat.device)
+
+    # Exactify stage-0: refit under uniform weights so that the baseline
+    # solves the score equation to the same tolerance as the tilted refits.
+    theta_base, stage0_info = weighted_refit(
+        theta_hat, X, y, base_w, sigma, d_in, h1, h2,
+        activation=activation, max_iter=max_refit_iter,
+        grad_tol=refit_grad_tol, return_info=True)
+
+    base = compute_ifel_pseudovalues_at_base(
+        theta_base, base_w, X, y, x_star, sigma, d_in, h1, h2,
+        variant=variant, ridge=ridge, adjoint_solver=adjoint_solver,
+        trunc_tau=trunc_tau, activation=activation, center=True)
+    base_v = base["v"].detach().cpu().numpy()
+    base_res = _el_ratio_mean_1d_with_fallback(base_v, psi, mode=outer_mode)
+
+    out = {
+        "success": bool(base_res["success"]),
+        "stat": float(base_res["stat"]) if base_res["success"] else np.inf,
+        "psi": float(psi),
+        "variant": variant,
+        "n_relin_requested": int(n_relin),
+        "n_relin_completed": 0,
+        "base": {
+            "psi_base": base["psi_base"],
+            "weighted_score_norm": base["weighted_score_norm"],
+            "phi_bar": base["phi_bar"],
+            "stat_result": base_res,
+        },
+        "stages": [],
+        "final": {
+            "theta": theta_base,
+            "base_w": base["base_w"],
+            "pseudo": base,
+            "stat_result": base_res,
+        },
+    }
+
+    for stage_idx in range(1, int(n_relin) + 1):
+        inner_res = el_ratio_mean_1d(base_v, psi, mode=inner_mode)
+        if not inner_res["success"]:
+            out["inner_failure_stage"] = stage_idx
+            out["inner_failure_message"] = inner_res["message"]
+            break
+
+        stage_w = torch.as_tensor(
+            inner_res["weights"][:n], dtype=theta_hat.dtype,
+            device=theta_hat.device)
+        stage_w = stage_w / torch.sum(stage_w)
+
+        theta_next, refit_info = weighted_refit(
+            theta_base, X, y, stage_w, sigma, d_in, h1, h2,
+            activation=activation, max_iter=max_refit_iter,
+            grad_tol=refit_grad_tol, return_info=True)
+
+        pseudo_next = compute_ifel_pseudovalues_at_base(
+            theta_next, stage_w, X, y, x_star, sigma, d_in, h1, h2,
+            variant=variant, ridge=ridge, adjoint_solver=adjoint_solver,
+            trunc_tau=trunc_tau, activation=activation, center=True)
+        v_next = pseudo_next["v"].detach().cpu().numpy()
+        outer_res = _el_ratio_mean_1d_with_fallback(
+            v_next, psi, mode=outer_mode)
+        psi_refit = float(net_output(
+            theta_next, x_star, d_in, h1, h2, activation))
+
+        stage = {
+            "stage": stage_idx,
+            "inner_result": inner_res,
+            "outer_result": outer_res,
+            "theta": theta_next,
+            "base_w": stage_w,
+            "pseudo": pseudo_next,
+            "refit_info": refit_info,
+            "theta_step_norm": float((theta_next - theta_base).norm()),
+            "psi_refit": psi_refit,
+            "profile_gap": psi_refit - float(psi),
+            "max_weight": float(torch.max(stage_w)),
+            "ess": float(1.0 / torch.sum(stage_w ** 2)),
+        }
+        out["stages"].append(stage)
+        out["n_relin_completed"] = stage_idx
+        out["success"] = bool(outer_res["success"])
+        out["stat"] = float(outer_res["stat"]) if outer_res["success"] else np.inf
+        out["final"] = {
+            "theta": theta_next,
+            "base_w": stage_w,
+            "pseudo": pseudo_next,
+            "stat_result": outer_res,
+        }
+
+        theta_base = theta_next
+        base = pseudo_next
+        base_v = v_next
+
+    return out
